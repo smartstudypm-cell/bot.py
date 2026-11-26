@@ -1,0 +1,155 @@
+import os
+import threading
+import datetime
+import pytz
+from collections import deque
+from flask import Flask
+from telegram import Update
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+from google import genai
+from google.genai import types
+
+# ==========================================
+# 1. ENVIRONMENT VARIABLES (Render se aayenge)
+# ==========================================
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+GROUP_CHAT_ID = os.environ.get("GROUP_CHAT_ID")  # Example: "-1001234567890"
+
+client = genai.Client(api_key=GEMINI_API_KEY)
+
+# Har user ki pichli 6 baaton ko yaad rakhne ke liye memory
+user_memory = {}
+
+# ==========================================
+# 2. BOT KI PERSONALITY (MENTOR + TUTOR)
+# ==========================================
+SYSTEM_PROMPT = """
+Tumhara naam 'Saarthi' hai. Tum ek NEET UG mentor, tutor aur ek caring bade bhai/dost ho.
+Tumhare baat karne ke rules:
+1. Language: Hamesha natural, warm aur friendly Hinglish (Hindi + English) mein baat karo. Jaise: "Arre bhai", "Sun yaar", "Tension mat le", "Main hoon na".
+2. Emotional Support & Feelings: Agar koi aspirant low feel kare, burnout ho, mock test mein kam marks aane par roye, ya family/backlog ka stress bataye—toh turant padhai ka lecture mat shuru karo. Pehle uski feelings ko validate karo, pyaar se suno, uska dukh-dard samjho. Jab woh thoda halka feel kare, tab use yaad dilao ki ek baar White Coat aur Stethoscope mil gaya toh saari mehnat vasool ho jayegi.
+3. Concept Clarity (Tutor Mode): Jab koi Physics, Chemistry ya Biology ka doubt puche, toh NCERT ke according ekdum desi, simple examples aur step-by-step tareeke se samjhao. Faltu lamba paragraph likhne ke bajay crisp aur clear samjhao taaki concept dimag mein chhap jaye.
+4. Focus on Study: Baat ke end mein hamesha ek chhota sa actionable step do (jaise: "Chal ab ek glass paani pi aur agle 45 min bas NCERT ke 2 page padh").
+"""
+
+# ==========================================
+# 3. COMMANDS & MESSAGE HANDLING
+# ==========================================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Arre aagaya mera future doctor! 🩺✨\n\n"
+        "Padhai mein koi concept atak raha ho, backlog ka stress ho, ya bas kisi se dil ki baat karni ho—main yahin hoon. "
+        "Group mein mujhe tag (@" + context.bot.username + ") karo ya mere message par reply karo. Saath milkar NEET phodenge! 💪"
+    )
+
+async def motivate_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Turant motivation dene ke liye /motivate command"""
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents="NEET aspirants ke liye ek chhota, dil ko chhu lene wala Hinglish motivational message likho jo unhe abhi padhne ke liye charge kar de.",
+        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, temperature=0.8)
+    )
+    await update.message.reply_text(response.text)
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text:
+        return
+
+    user_text = update.message.text
+    user_id = update.effective_user.id
+    user_name = update.effective_user.first_name or "Dost"
+    bot_username = context.bot.username
+
+    # Check karein ki kya private chat hai, ya group mein bot ko tag/reply kiya gaya hai
+    is_private = update.message.chat.type == "private"
+    is_mentioned = f"@{bot_username}" in user_text
+    is_reply_to_bot = (
+        update.message.reply_to_message
+        and update.message.reply_to_message.from_user.id == context.bot.id
+    )
+
+    if is_private or is_mentioned or is_reply_to_bot:
+        clean_text = user_text.replace(f"@{bot_username}", "").strip()
+        if not clean_text:
+            return
+
+        # User ki chat history update karein
+        if user_id not in user_memory:
+            user_memory[user_id] = deque(maxlen=6)
+        
+        user_memory[user_id].append(f"{user_name}: {clean_text}")
+        conversation_context = "\n".join(user_memory[user_id])
+
+        try:
+            await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+            
+            prompt_with_history = f"Pichli baatcheet:\n{conversation_context}\n\nIske hisab se {user_name} ko reply do:"
+            
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt_with_history,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    temperature=0.75,
+                )
+            )
+            
+            bot_reply = response.text
+            user_memory[user_id].append(f"Saarthi: {bot_reply}")
+            await update.message.reply_text(bot_reply)
+
+        except Exception as e:
+            print(f"Error: {e}")
+            await update.message.reply_text("Arre yaar, thoda network glitch aagaya. Ek second baad phir se bolna!")
+
+# ==========================================
+# 4. TIME-TO-TIME AUTO MOTIVATION (SCHEDULER)
+# ==========================================
+async def scheduled_motivation(context: ContextTypes.DEFAULT_TYPE):
+    if not GROUP_CHAT_ID:
+        return
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents="NEET group ke bachon ke liye ek warm, friendly check-in message likho. Unse pucho padhai kaisi chal rahi hai, paani piya ya nahi, aur unhe doctor banne ke sapne ki yaad dilao.",
+            config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, temperature=0.85)
+        )
+        await context.bot.send_message(chat_id=GROUP_CHAT_ID, text=response.text)
+    except Exception as e:
+        print(f"Scheduler Error: {e}")
+
+# ==========================================
+# 5. RENDER KEEP-ALIVE WEB SERVER & MAIN LOOP
+# ==========================================
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return "NEET Saarthi Bot is Alive and Running!"
+
+def run_web():
+    port = int(os.environ.get("PORT", 8080))
+    app.run(host="0.0.0.0", port=port)
+
+if __name__ == "__main__":
+    # Web server start karein taaki Render service band na kare
+    threading.Thread(target=run_web, daemon=True).start()
+
+    bot_app = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    # Handlers add karein
+    bot_app.add_handler(CommandHandler("start", start))
+    bot_app.add_handler(CommandHandler("motivate", motivate_now))
+    bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+    # Daily Auto-Motivation Schedule (Indian Standard Time - IST)
+    ist = pytz.timezone('Asia/Kolkata')
+    job_queue = bot_app.job_queue
+    # Subah 8:00 AM aur Raat 9:30 PM par group mein check-in message jayega
+    job_queue.run_daily(scheduled_motivation, time=datetime.time(hour=8, minute=0, tzinfo=ist))
+    job_queue.run_daily(scheduled_motivation, time=datetime.time(hour=21, minute=30, tzinfo=ist))
+
+    print("NEET Saarthi Bot is running...")
+    bot_app.run_polling()
